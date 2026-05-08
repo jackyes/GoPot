@@ -1,44 +1,83 @@
-# Simple Multi-Port Honeypot in Go
+# GoPot — Multi-Port TCP Honeypot
 
-This project is a simple, yet effective multi-port honeypot written in Go. It's designed to monitor and analyze potential malicious activities on various TCP ports. By logging detailed information about incoming network connections, it serves as a valuable tool for network security analysis.
+GoPot is a lightweight, multi-port TCP honeypot written in Go. It listens on configurable ports, responds with realistic service banners, and logs all connection details in structured JSON — designed for network threat monitoring and integration with fail2ban.
 
 ## Features
 
-- **Multi-Port Listening**: Capable of listening on multiple ports simultaneously, configurable via command-line flags.
-- **Detailed Connection Logging**: Logs detailed information about each connection including the port number, remote address, and the data received.
-- **Console Feedback**: Provides real-time feedback in the console for high-level activities like starting port listening and detecting new connections.
-- **Port Validation**: Ensures that only valid TCP port numbers are listened on.
-- **Dual Logging System**: Uses separate loggers for writing detailed logs to files and high-level information to the console.
+- **Multi-Port Listening** — Listen on arbitrary TCP ports simultaneously, configured via YAML.
+- **Realistic Service Banners** — Per-port banners that mimic real services (SSH, HTTP, MySQL, RDP, SMB, etc.).
+- **Structured JSON Logging** — Uses zerolog for structured logs written to both console (human-readable) and file (JSON), with automatic rotation via lumberjack.
+- **Concurrency Control** — Configurable maximum concurrent connections with semaphore-based limiting.
+- **Connection Timeout** — Configurable read/write deadline per connection.
+- **Payload Logging** — Logs both raw and hex-encoded client data for binary protocol analysis.
+- **Graceful Shutdown** — Context-based shutdown on SIGINT/SIGTERM, draining active connections cleanly.
+- **Fail2ban Integration** — Ships with fail2ban filter and jail configs for automatic IP banning.
 
 ## Getting Started
 
 ### Prerequisites
 
-- Go (version 1.15 or later)
+- Go 1.21 or later
+- Git
 
-### Installing
+### Install
 
-1. Clone the repository:
-   ```git clone https://github.com/jackyes/GoPot.git```
-2. Navigate to the cloned directory:
-   ```cd GoPot/```
-   
+```bash
+git clone https://github.com/jackyes/GoPot.git
+cd GoPot
+go mod tidy
+go build -o GoPot .
+```
+
 ### Usage
 
-Run the program with the following command, specifying the ports to listen on using the `-ports` flag:
+Edit `config.yaml` to set your ports, banners, and limits, then run:
 
-```go run GoPot.go -ports=22,80,8080```
+```bash
+./GoPot
+```
 
+## Configuration
 
-This will start the honeypot and listen on ports 22, 80, and 8080.
-Default ports are: ```21,23,110,135,136,137,138,139,445,995,143,993,3306,3389,5900,6379,27017,5060```  
-Note: Ports must be not used by other programs  
+All settings are in `config.yaml`:
+
+| Key | Description | Default |
+|---|---|---|
+| `ports` | List of TCP ports to listen on | — |
+| `max_connections` | Max concurrent connections (capped at 10000) | `100` |
+| `connection_timeout` | Read/write deadline in seconds | `10` |
+| `banners` | Per-port banner strings (`"port": "banner"`) | — |
+
+## Fail2ban Setup
+
+1. Copy the filter config:
+   ```bash
+   cp fail2ban/mygopot.conf /etc/fail2ban/filter.d/mygopot.conf
+   ```
+
+2. Add the jail to `/etc/fail2ban/jail.local`:
+   ```ini
+   [mygopot]
+   enabled = true
+   port = all
+   filter = mygopot
+   logpath = /path/to/gopot.log
+   maxretry = 1
+   findtime = 600
+   bantime = 3600
+   backend = auto
+   banaction = iptables-allports
+   ```
+
+3. Restart fail2ban:
+   ```bash
+   systemctl restart fail2ban
+   ```
 
 ## Logs
 
-Logs are written to files named in the format `log-YYYY-MM-DD.txt`, making it easy to track and analyze data over specific time periods.
+Logs are written to `gopot.log` in JSON format and rotated automatically (10 MB per file, 3 backups, 28 days retention, gzip compression). Console output is pretty-printed for real-time monitoring.
 
 ## Contributing
 
-Contributions to this project are welcome! Feel free to fork the repository, make changes, and submit pull requests.
-
+Pull requests are welcome. For major changes, open an issue first.

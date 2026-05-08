@@ -21,6 +21,7 @@ ports:
   - 5060
   - 8080
 max_connections: 100
+connection_timeout: 10
 log_path: "gopot.log"
 banners:
   "21": "220 ProFTPD Server ready.\r\n"

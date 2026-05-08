@@ -19,11 +19,12 @@ import (
 
 // Global variables for managing logging, connections, and synchronization
 var (
-	maxConnections    int                   // Maximum number of concurrent connections
-	semaphore         chan struct{}         // Semaphore for limiting concurrent connections
-	activeConnections map[net.Conn]struct{} // Map to track active connections
-	connMutex         sync.Mutex            // Mutex for synchronizing access to the activeConnections map
-	fakeBanners       map[string]string     // Map of port-specific banners
+	maxConnections     int                   // Maximum number of concurrent connections
+	connectionTimeout  time.Duration         // Timeout for connection read/write operations
+	semaphore          chan struct{}         // Semaphore for limiting concurrent connections
+	activeConnections  map[net.Conn]struct{} // Map to track active connections
+	connMutex          sync.Mutex            // Mutex for synchronizing access to the activeConnections map
+	fakeBanners        map[string]string     // Map of port-specific banners
 )
 
 // setupLoggers configures structured JSON logging with log rotation
@@ -68,15 +69,15 @@ func setupSignalHandling() context.Context {
 // handleConnection handles incoming connections and logs the details.
 // It also manages connection timeouts and closes the connection after handling.
 func handleConnection(conn net.Conn, port string) {
-	// Set a 10-second timeout for any read/write operations
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
-
 	defer func() {
 		connMutex.Lock()
+		_, stillTracked := activeConnections[conn]
 		delete(activeConnections, conn)
 		connMutex.Unlock()
-		<-semaphore  // Release semaphore
-		conn.Close() // Close the connection
+		<-semaphore // Release semaphore
+		if stillTracked {
+			conn.Close()
+		}
 	}()
 
 	clientAddr := conn.RemoteAddr().String()
@@ -89,6 +90,7 @@ func handleConnection(conn net.Conn, port string) {
 		Msg("New connection received")
 
 	// Send a port-specific banner if one exists
+	conn.SetWriteDeadline(time.Now().Add(connectionTimeout))
 	if banner, ok := fakeBanners[port]; ok {
 		_, err := conn.Write([]byte(banner))
 		if err != nil {
@@ -115,6 +117,7 @@ func handleConnection(conn net.Conn, port string) {
 	}
 
 	// Read and log client data
+	conn.SetReadDeadline(time.Now().Add(connectionTimeout))
 	buffer := make([]byte, 1024)
 	n, err := conn.Read(buffer)
 	if err != nil {
@@ -133,6 +136,7 @@ func handleConnection(conn net.Conn, port string) {
 		Str("remote_ip", clientAddr).
 		Str("port", port).
 		Str("data", data).
+		Str("data_hex", fmt.Sprintf("%x", buffer[:n])).
 		Msg("Data received from client")
 }
 
@@ -213,16 +217,23 @@ func main() {
 	// Load configuration values
 	ports := viper.GetStringSlice("ports")
 	maxConnections = viper.GetInt("max_connections")
+	if maxConnections <= 0 || maxConnections > 10000 {
+		log.Warn().Int("configured", maxConnections).Msg("max_connections out of range, using default 1000")
+		maxConnections = 1000
+	}
+	connectionTimeout = time.Duration(viper.GetInt("connection_timeout")) * time.Second
+	if connectionTimeout <= 0 {
+		connectionTimeout = 10 * time.Second
+	}
 	fakeBanners = viper.GetStringMapString("banners")
 
 	// Validate ports
 	var validPorts []string
 	for _, port := range ports {
-		portStr := fmt.Sprintf("%v", port)
-		if isValidPort(portStr) {
-			validPorts = append(validPorts, portStr)
+		if isValidPort(port) {
+			validPorts = append(validPorts, port)
 		} else {
-			log.Warn().Str("port", portStr).Msg("Invalid port number")
+			log.Warn().Str("port", port).Msg("Invalid port number")
 		}
 	}
 
