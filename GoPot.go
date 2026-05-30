@@ -25,6 +25,7 @@ var (
 	activeConnections  map[net.Conn]struct{} // Map to track active connections
 	connMutex          sync.Mutex            // Mutex for synchronizing access to the activeConnections map
 	fakeBanners        map[string]string     // Map of port-specific banners
+	handlerWg          sync.WaitGroup        // WaitGroup for tracking active handler goroutines
 )
 
 // setupLoggers configures structured JSON logging with log rotation
@@ -46,7 +47,8 @@ func setupLoggers() {
 	log.Logger = zerolog.New(multi).With().Timestamp().Logger()
 }
 
-// setupSignalHandling creates a context that is cancelled on SIGINT or SIGTERM
+// setupSignalHandling creates a context that is cancelled on SIGINT or SIGTERM.
+// A second signal triggers an immediate forced exit via os.Exit(1).
 func setupSignalHandling() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -61,6 +63,14 @@ func setupSignalHandling() context.Context {
 			Msg("Received shutdown signal")
 
 		cancel() // Cancel the context to trigger graceful shutdown
+
+		// Wait for a second signal — if user presses Ctrl+C again, force exit
+		sig2 := <-sigs
+		log.Warn().
+			Str("event", "force_exit").
+			Str("signal", sig2.String()).
+			Msg("Received second signal — forcing exit")
+		os.Exit(1)
 	}()
 
 	return ctx
@@ -78,6 +88,7 @@ func handleConnection(conn net.Conn, port string) {
 		if stillTracked {
 			conn.Close()
 		}
+		handlerWg.Done() // Signal that this handler is complete
 	}()
 
 	clientAddr := conn.RemoteAddr().String()
@@ -141,7 +152,10 @@ func handleConnection(conn net.Conn, port string) {
 }
 
 // listenOnPort listens on a specified port and handles incoming connections.
-// It acquires a semaphore before accepting a connection to limit concurrency.
+// The semaphore is acquired only after a connection is accepted, so the
+// concurrency limit applies to actively handled connections, not waiting
+// goroutines. The ctx.Done() check before semaphore acquisition ensures
+// clean shutdown even when all slots are held.
 func listenOnPort(ctx context.Context, port string, wg *sync.WaitGroup) {
 	defer wg.Done()
 
@@ -166,11 +180,19 @@ func listenOnPort(ctx context.Context, port string, wg *sync.WaitGroup) {
 	}()
 
 	for {
-		semaphore <- struct{}{} // Acquire semaphore
+		// Check for shutdown before blocking on Accept
+		select {
+		case <-ctx.Done():
+			log.Info().
+				Str("event", "listener_stopped").
+				Str("port", port).
+				Msg("Stopping listener due to context cancellation")
+			return
+		default:
+		}
+
 		connection, err := listener.Accept()
 		if err != nil {
-			<-semaphore // Release semaphore on error
-
 			// Check if the error is due to context cancellation
 			select {
 			case <-ctx.Done():
@@ -190,10 +212,28 @@ func listenOnPort(ctx context.Context, port string, wg *sync.WaitGroup) {
 			}
 		}
 
+		// Acquire semaphore AFTER successful accept so the limit applies
+		// to actively handled connections, not waiting goroutines.
+		// Use select to check ctx.Done() in case of shutdown while waiting
+		// for a semaphore slot.
+		select {
+		case semaphore <- struct{}{}:
+			// Acquired, proceed
+		case <-ctx.Done():
+			// Shutting down — close the freshly accepted connection
+			connection.Close()
+			log.Info().
+				Str("event", "listener_stopped").
+				Str("port", port).
+				Msg("Dropping new connection due to context cancellation")
+			return
+		}
+
 		connMutex.Lock()
 		activeConnections[connection] = struct{}{}
 		connMutex.Unlock()
 
+		handlerWg.Add(1)
 		go handleConnection(connection, port)
 	}
 }
@@ -213,6 +253,9 @@ func main() {
 	if err := viper.ReadInConfig(); err != nil {
 		log.Fatal().Err(err).Msg("Error reading config file")
 	}
+
+	// Set up logging early so all validation messages appear in the log file
+	setupLoggers()
 
 	// Load configuration values
 	ports := viper.GetStringSlice("ports")
@@ -242,7 +285,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLoggers()
 	ctx := setupSignalHandling()
 
 	semaphore = make(chan struct{}, maxConnections)
@@ -259,6 +301,9 @@ func main() {
 
 	// Wait for all listeners to shut down gracefully
 	wg.Wait()
+
+	// Wait for all in-flight handlers to complete before closing connections
+	handlerWg.Wait()
 
 	// Close any remaining connections
 	closeOpenConnections()
